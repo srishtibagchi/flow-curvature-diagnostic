@@ -384,6 +384,191 @@ particles are not independent training runs. Two smoke seeds show points and
 ranges, not persuasive confidence intervals. At five or more seeds, reported
 bootstrap intervals are explicitly exploratory and use model seeds.
 
+## JSON-driven trajectory and image-quality suite
+
+The new suite extends the staged runner without changing the old CLI. Its
+experimental grid is **representation × coupling × training-data size ×
+capacity profile × training seed**, with **training checkpoints × solver
+grids × measurement grids** evaluated within each stream. Training checkpoints
+reuse prefixes; numerical refinement never retrains a model. Validation images
+stay disjoint and fixed across data-size arms; training subsets are nested.
+
+Required geometry outputs, in both checkpoint-native and continuous decoded
+RGB coordinates, are:
+
+- `normalized_bending = bending_energy * path_length`;
+- `relative_length_excess = path_length / chord_length - 1`.
+
+Per-particle metrics include path/chord lengths, stationary fraction and
+undefined counts. Native and decoded solver convergence are checked on common
+measurement times, separately from finite-difference refinement. Two successive
+passing checks are required; unresolved grids remain explicitly unresolved.
+Straight-native-path decoder controls remain available. Raw native bending is
+not a meaningful cross-representation ranking.
+
+### Image quality is separate from geometry
+
+| Question | Metrics | Reference / resolution |
+| --- | --- | --- |
+| Are generated images distributionally plausible? | FID, KID mean/subset std, pixel diversity, sample grids | Original CIFAR RGB at 32×32; generated RGB downsampled to 32×32 |
+| How faithfully does the frozen representation reconstruct? | PSNR, SSIM, MS-SSIM, LPIPS, MSE | Paired `decode(encode(image))` and the same 256×256 rendered image |
+
+PSNR/SSIM/LPIPS do **not** compare arbitrary generated images with unrelated real
+images. Generation is unpaired. Quality inputs are separately clamped to `[0,1]`,
+with out-of-range fractions reported; geometry and legacy continuous metrics
+remain unclipped. Resizing uses PyTorch bicubic antialiasing with
+`align_corners=False`; Inception uses torch-fidelity's standard feature/resize
+protocol and uint8 inputs. FID keeps its standard 2048 feature dimensions.
+Exact reconstruction PSNR is positive infinity, represented by JSON `null`
+with an explicit exact-reconstruction count, not silently averaged as zero.
+
+The research profile uses 1,000 real/generated validation images at checkpoints
+and 10,000 each for explicitly selected test finalists. Generation counts are
+independent of the smaller trajectory counts. Endpoint-only RK4 and feature
+extraction are batched; full quality-generation trajectories are not retained.
+Reconstruction results and real features are cached with input/weight/version
+identity. KID subset size/count and RNG seed are configurable.
+
+Small-sample FID is biased and unreliable; smoke results are labeled exploratory.
+KID can be negative, and its subset std is not model-seed uncertainty. Reports
+include a disjoint real-vs-real training/validation reference, relative diversity,
+quality-versus-bending plots, image grids and model-seed summaries.
+There is no universal automatic "good images" verdict: inspect FID/KID relative
+to references, diversity, visual artifacts and numerical/training convergence.
+Reconstruction quality alone cannot certify generation quality.
+
+### Run without an assistant
+
+For one-command setup **and** execution from the repository root:
+
+```bash
+# CPU: bootstraps uv if missing, prepares the locked environment, then runs smoke.
+./scripts/setup_and_run_image_suite.sh cpu-smoke --download-assets
+
+# CUDA: choose the PyTorch CUDA wheel index compatible with your GPU/driver.
+./scripts/setup_and_run_image_suite.sh cuda-research \
+  --cuda-index "$CUDA_INDEX" --download-assets
+```
+
+Set `CUDA_INDEX` to the wheel index from the
+[PyTorch installation selector](https://pytorch.org/get-started/locally/),
+for example `https://download.pytorch.org/whl/cu130` **only if compatible**.
+The wrapper installs CUDA wheels into `.venv-cuda`, pins their exact versions
+for subsequent setup/resume, and verifies actual CUDA availability; it never
+applies the CPU lockfile to that environment. Missing `uv` is installed into
+the ignored `.venv-suite-tools` using Python 3 with venv/pip support, not into
+system Python. Setup requires network access for missing packages/interpreters.
+
+Both commands print work/resource checks and asset manifests, explicitly
+download assets because of the flag, and then run offline. Omit
+`--download-assets` when approved assets are already cached. Repeating the
+command resumes compatible experiment outputs. Optional `--plan-only` prepares
+dependencies and previews without downloading model/data assets or running
+experiments; it cannot be combined with `--download-assets`.
+`--output-dir`, `--cache-dir` and `--selection` are forwarded, so test finalists
+can be included in the same run. Defaults are `results/suite-smoke` and
+`results/suite-research`. Research compute remains expensive and opt-in.
+
+For manual environment setup or separate phases instead:
+
+From the repository root, prepare the CPU environment:
+
+```bash
+uv sync --locked --extra image --extra quality --extra notebook
+
+# Dry-run: counts, planned outputs, RAM/disk estimates; no training or downloads.
+bash scripts/run_image_suite.sh configs/image-suite-smoke.json plan \
+  --output-dir results/suite-smoke
+
+# Inspect the dataset/representation and metric-weight manifests first.
+bash scripts/run_image_suite.sh configs/image-suite-smoke.json asset-manifest
+
+# Explicit one-time approval to download the manifest's required assets.
+bash scripts/run_image_suite.sh configs/image-suite-smoke.json download-assets
+
+# Offline training, checkpoint validation, convergence and reports.
+bash scripts/run_image_suite.sh configs/image-suite-smoke.json all \
+  --output-dir results/suite-smoke
+
+# Select finalists using validation results, then evaluate their frozen weights.
+# This example selection matches the smoke config only.
+bash scripts/run_image_suite.sh configs/image-suite-smoke.json finalists \
+  --output-dir results/suite-smoke \
+  --selection configs/image-suite-finalists.example.json
+```
+
+Repeat `all` with the same config/output directory to resume. Changed configs
+require a new output directory. `train`, `evaluate` and `aggregate` are separate
+phases; `all --selection YOUR_SELECTION.json` also evaluates those finalists.
+Without selection, test quality is explicitly reserved and never computed.
+The script defaults to `plan`, accepts normal CLI path options and propagates
+failures. It never installs packages, deletes runs or downloads implicitly.
+The equivalent Python command is
+`python -m flow_curvature.image_suite --config CONFIG.json --phase PHASE`.
+
+The quality extra provides pinned TorchMetrics/torch-fidelity implementations.
+FID/KID require pretrained Inception weights; LPIPS additionally requires
+AlexNet and the distance weights bundled with TorchMetrics. Setup records file
+sizes, sources, SHA256 and weight-license caveats in `data/images/quality/`.
+Missing/corrupt weights cause explicit offline failures. Initial downloaded
+Inception hashes are recorded locally, not publisher-signature authenticated.
+Dataset/representation downloads retain the existing license-review caveats.
+No research run or metric-weight download is performed merely by installing
+the extra or opening the notebook.
+
+### Research JSON and CUDA
+
+`configs/image-suite-research.json` is an **opt-in**, large profile: all five
+spaces, both couplings, 1k/10k training subsets, five seeds, 200/1000/5000 update
+checkpoints, narrow and width-768 capacity arms, and 16/32/64/128 step grids.
+It defines 200 training streams and 600 evaluated checkpoints. Retained
+full-dimensional paths can require substantial disk space: inspect `plan`
+and adjust the explicit budget before executing. Passing resource guards does
+not promise training convergence or GPU memory sufficiency.
+
+Capacity profiles expose width, depth, heads, batch size and learning rate.
+Optional `overrides` map representation names to those fields, for example
+`"overrides": {"sd_vae": {"width": 512, "depth": 6, "heads": 8}}`.
+Give each profile a descriptive `control` label. Reports record full/backbone
+parameters, patch features, velocity evaluations and measured runtime.
+Shared widths, training updates or labels do not imply matched total parameters
+or compute. Cross-representation effects keep data/budget/profile/coupling
+identities aligned rather than pooling unlike experiments.
+
+The repository's locked environment deliberately installs **CPU** PyTorch.
+For CUDA, create a separate environment and install compatible CUDA wheels
+using the [PyTorch installation selector](https://pytorch.org/get-started/locally/):
+
+```bash
+uv venv --python 3.12 .venv-cuda
+# Set CUDA_INDEX to the supported wheel index from the PyTorch selector.
+uv pip install --python .venv-cuda/bin/python \
+  --index-url "$CUDA_INDEX" 'torch>=2.14,<3' 'torchvision>=0.29.1,<=0.29.2'
+uv pip install --python .venv-cuda/bin/python -e '.[image,quality]'
+.venv-cuda/bin/python -c 'import torch; assert torch.cuda.is_available()'
+
+FLOW_SUITE_PYTHON="$PWD/.venv-cuda/bin/python" \
+  bash scripts/run_image_suite.sh configs/image-suite-research.json plan \
+  --output-dir results/suite-research
+
+# Only after inspecting counts/resources and explicitly preparing assets:
+FLOW_SUITE_PYTHON="$PWD/.venv-cuda/bin/python" \
+  bash scripts/run_image_suite.sh configs/image-suite-research.json all \
+  --output-dir results/suite-research
+```
+
+Do not `uv sync` the CPU-pinned repository environment into the CUDA environment.
+Actual library/CUDA/device/source provenance is recorded in run manifests.
+CUDA requests fail rather than silently falling back to CPU.
+
+`suite.json`, `measurements.csv`, `quality.csv`, `aggregate.json`,
+`representation_contrasts.csv`, `runtime.json` and geometry/quality plots form
+the top-level report. Child sweeps retain snapshots, disk-backed native/decoded
+paths, solver/measurement metrics, decoder controls and quality/image grids.
+`quality.csv` separates validation and selected test rows. The existing
+read-only sweep notebook accepts a suite root through `FLOW_SWEEP_RESULTS`.
+Seed intervals are exploratory; particles are not independent trained models.
+
 ### CPU and GPU runtime estimates
 
 `runtime.json` reports observed setup, training/validation, OT assignment,

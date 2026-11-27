@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import resource
 import time
+from typing import Callable
 
 import numpy as np
 from scipy.spatial.distance import pdist
@@ -44,6 +45,11 @@ class SweepConfig:
     disk_budget_gb: float = 20
     relative_tolerance: float = 0.05
     absolute_tolerance: float = 1e-6
+    heads: int = 4
+    learning_rate: float = 1e-3
+    couplings: tuple[str, ...] = ("independent", "ot")
+    measurement_grids: tuple[int, ...] | None = None
+    decoded_solver_checks: bool = False
 
     def __post_init__(self):
         if self.schema_version != 1:
@@ -72,7 +78,18 @@ class SweepConfig:
         if not self.capacities or len(set(self.capacities)) != len(self.capacities):
             raise ValueError("Capacities must be unique.")
         for width, depth in self.capacities:
-            DiTConfig((3, 256, 256), 16, width=width, depth=depth)
+            DiTConfig((3, 256, 256), 16, width=width, depth=depth, heads=self.heads, learning_rate=self.learning_rate)
+        if not self.couplings or len(set(self.couplings)) != len(self.couplings) or set(self.couplings) - {"independent", "ot"}:
+            raise ValueError("Unknown or duplicate coupling.")
+        if self.measurement_grids is not None:
+            values = self.measurement_grids
+            if (
+                len(values) < 3 or tuple(sorted(set(values))) != values or min(values) < 2
+                or any(self.grids[-1] % grid for grid in values)
+                or any(b % a for a, b in zip(values, values[1:]))
+                or any(grid % values[0] for grid in self.grids)
+            ):
+                raise ValueError("Measurement grids need nested divisors and a common solver measurement grid.")
         if not self.representations or len(set(self.representations)) != len(self.representations) or any(
             name not in NAMES for name in self.representations
         ):
@@ -83,9 +100,9 @@ class SweepConfig:
     @classmethod
     def from_dict(cls, values: dict):
         values = dict(values)
-        for key in ("training_seeds", "checkpoints", "grids", "representations"):
+        for key in ("training_seeds", "checkpoints", "grids", "representations", "couplings", "measurement_grids"):
             if key in values:
-                values[key] = tuple(values[key])
+                values[key] = tuple(values[key]) if values[key] is not None else None
         if "capacities" in values:
             values["capacities"] = tuple(tuple(item) for item in values["capacities"])
         return cls(**values)
@@ -96,22 +113,25 @@ def directory_bytes(root: Path) -> int:
 
 
 def work_plan(config: SweepConfig) -> dict:
-    streams = len(config.representations) * 2 * len(config.capacities) * len(config.training_seeds)
+    streams = len(config.representations) * len(config.couplings) * len(config.capacities) * len(config.training_seeds)
     checkpoints = streams * len(config.checkpoints)
     steps = config.grids[-1]
+    decoded_frames = steps + 1
+    if config.decoded_solver_checks:
+        decoded_frames += (len(config.grids) - 1) * ((config.measurement_grids or config.grids)[0] + 1)
     return {
         "schema_version": 1, "config": asdict(config),
         "training_streams": streams, "evaluated_checkpoints": checkpoints,
         "total_training_updates": streams * config.checkpoints[-1],
         "native_grid_evaluations": checkpoints * len(config.grids),
-        "decoded_path_frames": checkpoints * config.n_decode * (steps + 1),
+        "decoded_path_frames": checkpoints * config.n_decode * decoded_frames,
         "decoded_control_frames": checkpoints * config.n_decode * (steps + 1),
         "neural_decode_frames": sum(
             name != "pixels" for name in config.representations
-        ) * 2 * len(config.capacities) * len(config.training_seeds) * len(config.checkpoints) * (
-            2 * config.n_decode * (steps + 1) + config.n_eval
+        ) * len(config.couplings) * len(config.capacities) * len(config.training_seeds) * len(config.checkpoints) * (
+            config.n_decode * (steps + 1 + decoded_frames) + config.n_eval
         ),
-        "note": "Pixel identity requires no neural decoder. Coarser measurement grids reuse finest frames.",
+        "note": "Measurement refinements reuse finest frames; optional decoded solver checks independently decode other solves.",
     }
 
 
@@ -130,11 +150,11 @@ def budget_guard(config: SweepConfig, root: Path, cache: Path) -> dict:
             spec = next((s for s in SPECS if s.name == name), None)
             shape, patch = (spec.shape, spec.patch_size) if spec else ((3, 256, 256), 16)
             for width, depth in config.capacities:
-                model = TinyDiT(DiTConfig(shape, patch, width=width, depth=depth))
+                model = TinyDiT(DiTConfig(shape, patch, width=width, depth=depth, heads=config.heads))
                 model_bytes = sum(p.numel() for p in model.parameters()) * 4
                 parameter_bytes += model_bytes * 3
                 largest_training_model = max(largest_training_model, model_bytes * 4)
-    checkpoints_bytes = parameter_bytes * 2 * len(config.training_seeds) * len(config.checkpoints)
+    checkpoints_bytes = parameter_bytes * len(config.couplings) * len(config.training_seeds) * len(config.checkpoints)
     cache_reserve = (config.n_train + 2 * config.n_validation) * (
         3 * 256**2 + sum(dimensions[n] for n in config.representations)
     ) * 4
@@ -219,60 +239,86 @@ def evaluate_checkpoint(
     model.load_state_dict(state["model"])
     velocity = as_image_velocity(model)
     times = np.linspace(0, 1, config.grids[-1] + 1)
-    before = time.perf_counter()
-    finest = np.stack([
-        integrate(velocity, particle.reshape(1, -1), times)[:, 0].reshape(len(times), *model.config.shape)
-        for particle in initial
-    ], axis=1)
-    integration_seconds = time.perf_counter() - before
-    before = time.perf_counter()
-    native = transform.invert(finest)
-    extra_integration_seconds = 0.0
-    common_times = times[::config.grids[-1] // config.grids[0]]
-    native_metrics, solver_metrics, position_errors = {}, {}, {}
-    for grid in config.grids:
-        stride = config.grids[-1] // grid
-        t = times[::stride]
-        paths = native[::stride]
-        native_metrics[str(grid)] = image_metrics(paths, t)
-        if grid == config.grids[-1]:
-            solver_metrics[str(grid)] = image_metrics(native[::config.grids[-1] // config.grids[0]], common_times)
-            position_errors[str(grid)] = 0.0
-        else:
-            start = time.perf_counter()
-            coarse = np.stack([
-                integrate(velocity, point.reshape(1, -1), t)[:, 0].reshape(len(t), *model.config.shape)
-                for point in initial
-            ], axis=1)
-            elapsed = time.perf_counter() - start
-            integration_seconds += elapsed
-            extra_integration_seconds += elapsed
-            coarse = transform.invert(coarse)
-            position_errors[str(grid)] = float(np.sqrt(np.square(coarse.astype(np.float64) - paths).mean()))
-            solver_metrics[str(grid)] = image_metrics(coarse[::grid // config.grids[0]], common_times)
-    diagnostics_seconds = time.perf_counter() - before - extra_integration_seconds
-    before = time.perf_counter()
-    decoded, control = [], []
-    for i in range(config.n_decode):
-        images, straight = [], []
-        for j, t in enumerate(times):
-            point = torch.from_numpy(native[j, i:i+1].copy())
-            images.append(representation.decode(point).numpy()[0])
-            linear = np.asarray((1-t) * native[0, i:i+1] + t * native[-1, i:i+1], dtype=np.float32)
-            straight.append(representation.decode(torch.from_numpy(linear.copy())).numpy()[0])
-        decoded.append(np.stack(images))
-        control.append(np.stack(straight))
-    decoded = np.stack(decoded, axis=1)
-    control = np.stack(control, axis=1)
-    endpoints = np.concatenate([
-        representation.decode(torch.from_numpy(native[-1, i:i+1].copy())).numpy()
-        for i in range(config.n_eval)
-    ])
-    decode_seconds = time.perf_counter() - before
+    measurement_grids = config.measurement_grids or config.grids
+    common_grid = measurement_grids[0]
+    common_times = times[::config.grids[-1] // common_grid]
+    directory.mkdir(parents=True, exist_ok=True)
+    native = np.lib.format.open_memmap(
+        directory / "native.npy", mode="w+", dtype=np.float32,
+        shape=(len(times), config.n_eval, *model.config.shape),
+    )
+    decoded = control = None
+    native_parts = {str(grid): [] for grid in measurement_grids}
+    solver_parts = {str(grid): [] for grid in config.grids}
+    pixel_solver_parts = {str(grid): [] for grid in config.grids}
+    position_errors = {str(grid): 0.0 for grid in config.grids}
+    integration_seconds = decode_seconds = diagnostics_seconds = 0.0
+    endpoints = []
+    for particle in range(config.n_eval):
+        before = time.perf_counter()
+        finest = transform.invert(integrate(
+            velocity, initial[particle].reshape(1, -1), times,
+        ).reshape(len(times), 1, *model.config.shape))
+        native[:, particle:particle + 1] = finest
+        integration_seconds += time.perf_counter() - before
+        before = time.perf_counter()
+        endpoint = representation.decode(torch.from_numpy(finest[-1].copy())).numpy()
+        endpoints.append(endpoint)
+        if particle < config.n_decode:
+            frames, controls = [], []
+            for j, t in enumerate(times):
+                frames.append(representation.decode(torch.from_numpy(finest[j].copy())).numpy()[0])
+                linear = np.asarray((1 - t) * finest[0] + t * finest[-1], dtype=np.float32)
+                controls.append(representation.decode(torch.from_numpy(linear)).numpy()[0])
+            frames, controls = np.stack(frames), np.stack(controls)
+            if decoded is None:
+                shape = (len(times), config.n_decode, *frames.shape[1:])
+                decoded = np.lib.format.open_memmap(directory / "decoded.npy", mode="w+", dtype=np.float32, shape=shape)
+                control = np.lib.format.open_memmap(directory / "control.npy", mode="w+", dtype=np.float32, shape=shape)
+            decoded[:, particle], control[:, particle] = frames, controls
+        decode_seconds += time.perf_counter() - before
+        before = time.perf_counter()
+        for grid in measurement_grids:
+            stride = config.grids[-1] // grid
+            native_parts[str(grid)].append(image_metrics(finest[::stride], times[::stride]))
+        diagnostics_seconds += time.perf_counter() - before
+        for grid in config.grids:
+            stride = config.grids[-1] // grid
+            t = times[::stride]
+            before = time.perf_counter()
+            coarse = finest if grid == config.grids[-1] else transform.invert(integrate(
+                velocity, initial[particle].reshape(1, -1), t,
+            ).reshape(len(t), 1, *model.config.shape))
+            integration_seconds += time.perf_counter() - before
+            before = time.perf_counter()
+            position_errors[str(grid)] += float(np.square(coarse.astype(np.float64) - finest[::stride]).mean())
+            solver_parts[str(grid)].append(image_metrics(coarse[::grid // common_grid], common_times))
+            diagnostics_seconds += time.perf_counter() - before
+            if config.decoded_solver_checks and particle < config.n_decode:
+                before = time.perf_counter()
+                if grid == config.grids[-1]:
+                    pixel_paths = frames[::config.grids[-1] // common_grid, None]
+                else:
+                    pixel_paths = np.stack([
+                        representation.decode(torch.from_numpy(point.copy())).numpy()[0]
+                        for point in coarse[::grid // common_grid]
+                    ])[:, None]
+                decode_seconds += time.perf_counter() - before
+                before = time.perf_counter()
+                pixel_solver_parts[str(grid)].append(image_metrics(pixel_paths, common_times))
+                diagnostics_seconds += time.perf_counter() - before
+    native.flush()
+    decoded.flush()
+    control.flush()
+    endpoints = np.concatenate(endpoints)
+    concatenate = lambda items: {name: np.concatenate([item[name] for item in items]) for name in items[0]}
+    native_metrics = {grid: concatenate(parts) for grid, parts in native_parts.items()}
+    solver_metrics = {grid: concatenate(parts) for grid, parts in solver_parts.items()}
+    position_errors = {grid: float(np.sqrt(value / config.n_eval)) for grid, value in position_errors.items()}
     before = time.perf_counter()
     pixel_metrics = {
         str(grid): image_metrics(decoded[::config.grids[-1] // grid], times[::config.grids[-1] // grid])
-        for grid in config.grids
+        for grid in measurement_grids
     }
     controls = image_metrics(control, times)
     directory.mkdir(parents=True, exist_ok=True)
@@ -283,8 +329,18 @@ def evaluate_checkpoint(
     save_image_grid(decoded[:, 0][::max(1, config.grids[-1] // 8)], directory / "path.png")
     save_image_grid(endpoints, directory / "endpoints.png")
     changes = {}
-    for space, metrics in (("native_measurement", native_metrics), ("native_solver", solver_metrics), ("pixel_measurement", pixel_metrics)):
-        sequence = [metrics[str(grid)] for grid in config.grids]
+    sequences = [
+        ("native_measurement", native_metrics, measurement_grids),
+        ("native_solver", solver_metrics, config.grids),
+        ("pixel_measurement", pixel_metrics, measurement_grids),
+    ]
+    if config.decoded_solver_checks:
+        pixel_solver_metrics = {grid: concatenate(parts) for grid, parts in pixel_solver_parts.items()}
+        sequences.append(("pixel_solver", pixel_solver_metrics, config.grids))
+        for grid, values in pixel_solver_metrics.items():
+            np.savez_compressed(directory / f"pixel-solver-{grid}.npz", **values)
+    for space, metrics, grids in sequences:
+        sequence = [metrics[str(grid)] for grid in grids]
         pairs = [comparison_changes(a, b, config) for a, b in zip(sequence, sequence[1:])]
         changes[space] = {"status": grid_status(pairs), "successive_changes": pairs}
     return {
@@ -295,9 +351,9 @@ def evaluate_checkpoint(
         "pixel": {grid: metric_summary(values) for grid, values in pixel_metrics.items()},
         "control": metric_summary(controls), "grid_checks": changes,
         "solver_shared_time_rms_errors": position_errors,
-        "solver_metric_measurement_steps": config.grids[0],
+        "solver_metric_measurement_steps": common_grid,
         "native_particles": config.n_eval, "decoded_particles": list(range(config.n_decode)),
-        "pixel_solver_status": "not_checked_independently",
+        "pixel_solver_status": changes["pixel_solver"]["status"] if config.decoded_solver_checks else "not_checked_independently",
         "endpoint_quality_validation": endpoint_quality(endpoints, validation, bandwidth),
         "test_quality": "reserved_for_explicit_finalist_evaluation",
         "timings": {
@@ -305,12 +361,18 @@ def evaluate_checkpoint(
             "diagnostics_and_io_seconds": max(0, diagnostics_seconds + time.perf_counter() - before),
         },
         "parameter_count": sum(p.numel() for p in model.parameters()),
+        "backbone_parameter_count": sum(p.numel() for block in model.blocks for p in block.parameters()),
+        "solver_velocity_evaluations": config.n_eval * sum(4 * grid for grid in config.grids),
         "patch_features": model.config.shape[0] * model.config.patch_size**2,
         "backbone_width": model.config.width,
     }
 
 
-def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", selection: dict | None = None) -> dict:
+def run_sweep(
+    config: SweepConfig, root: Path, cache: Path, phase: str = "all", selection: dict | None = None,
+    *, image_data: tuple[dict, dict] | None = None,
+    quality_callback: Callable | None = None,
+) -> dict:
     if config.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; no CPU fallback.")
     torch.set_num_threads(config.threads)
@@ -322,8 +384,9 @@ def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", 
     manifest_path = root / "sweep.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
-        if manifest["config"] != identity:
+        if SweepConfig.from_dict(manifest["config"]) != config:
             raise ValueError("Sweep config mismatch; choose a different output directory.")
+        manifest["config"] = identity
     else:
         manifest = {
             "schema_version": 1, "config": identity, "status": "in_progress", "streams": {},
@@ -335,7 +398,7 @@ def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", 
     if selection is not None:
         allowed = {
             f"{name}-{coupling}-w{width}-d{depth}-s{seed}"
-            for name in config.representations for coupling in ("independent", "ot")
+            for name in config.representations for coupling in config.couplings
             for width, depth in config.capacities for seed in config.training_seeds
         }
         unknown = set(selection["stream_ids"]) - allowed
@@ -361,7 +424,7 @@ def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", 
     write_json(manifest_path, manifest)
     try:
         start = time.perf_counter()
-        images, metadata = prepare_splits(config, cache)
+        images, metadata = prepare_splits(config, cache) if image_data is None else image_data
         manifest["dataset"] = metadata
         bandwidth_count = min(config.n_train, 32)
         bandwidth_data = np.asarray(images["train"][:bandwidth_count], dtype=np.float64).reshape(bandwidth_count, -1)
@@ -378,7 +441,10 @@ def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", 
             spec = next((asdict(s) for s in SPECS if s.name == name), {"name": name})
             all_targets = {}
             for split in ("train", "validation"):
-                identity_cache = {"split": split, "dataset": metadata, "representation": spec}
+                identity_cache = {
+                    "split": split, "dataset": metadata.get("split_identity", metadata),
+                    "count": len(images[split]), "representation": spec,
+                }
                 targets, _ = encode_targets(representation, images[split], cache / "sweep-latents", identity_cache)
                 all_targets[split] = targets
             transform = fit_scalar_transform(all_targets["train"])
@@ -390,7 +456,7 @@ def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", 
             for width, depth in config.capacities:
                 for seed in config.training_seeds:
                     fingerprints = []
-                    for coupling in ("independent", "ot"):
+                    for coupling in config.couplings:
                         stream_id = f"{name}-{coupling}-w{width}-d{depth}-s{seed}"
                         if selection is not None and stream_id not in selection["stream_ids"]:
                             manifest["streams"].setdefault(stream_id, {"status": "not_selected"})
@@ -405,6 +471,7 @@ def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", 
                         training = DiTConfig(
                             representation.shape, representation.patch_size, width=width, depth=depth,
                             steps=config.checkpoints[-1], batch_size=config.batch_size, seed=seed,
+                            heads=config.heads, learning_rate=config.learning_rate,
                         )
                         checkpoints_dir = stream_dir / "checkpoints"
                         existing = sorted(
@@ -445,6 +512,10 @@ def run_sweep(config: SweepConfig, root: Path, cache: Path, phase: str = "all", 
                                         state, transform, config, representation, initial,
                                         evaluation_dir, images["validation"], images["test"], bandwidth,
                                     )
+                                    if quality_callback is not None:
+                                        result["quality"] = quality_callback(
+                                            state, transform, representation, evaluation_dir,
+                                        )
                                     result.update(
                                         representation=name, coupling=coupling, width=width, depth=depth,
                                         seed=seed, checkpoint=f"{stream_id}/checkpoints/step-{update}.pt",

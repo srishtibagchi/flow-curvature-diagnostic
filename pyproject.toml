@@ -25,6 +25,7 @@ image = [
     "huggingface-hub>=0.34,<1",
 ]
 notebook = ["jupyterlab>=4,<5", "ipykernel>=6,<8"]
+quality = ["torchmetrics==1.9.0", "torch-fidelity==0.3.0"]
 
 [dependency-groups]
 dev = ["pytest>=8,<10"]
@@ -41,6 +42,7 @@ explicit = true
 [project.scripts]
 flow-curvature = "flow_curvature.experiment:main"
 flow-curvature-images = "flow_curvature.image_experiment:main"
+flow-curvature-suite = "flow_curvature.image_suite:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

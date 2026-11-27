@@ -1,0 +1,16 @@
+{
+  "schema_version": 2,
+  "reason": "Example for the smoke profile only. Choose research finalists using validation quality and resolved geometry, not test scores.",
+  "finalists": [
+    {
+      "child": "n4-small-pixels",
+      "stream": "pixels-independent-w8-d1-s42",
+      "update": 2
+    },
+    {
+      "child": "n4-small-pixels",
+      "stream": "pixels-ot-w8-d1-s42",
+      "update": 2
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "label": "cuda-research-opt-in",
+  "representations": ["dinov2", "siglip2", "mae", "sd_vae", "pixels"],
+  "couplings": ["independent", "ot"],
+  "training_sizes": [1000, 10000],
+  "training_seeds": [42, 43, 44, 45, 46],
+  "checkpoints": [200, 1000, 5000],
+  "capacities": [
+    {
+      "name": "bottleneck",
+      "width": 64,
+      "depth": 2,
+      "heads": 4,
+      "batch_size": 8,
+      "learning_rate": 0.001,
+      "control": "shared_backbone_with_unequal_patch_bottleneck"
+    },
+    {
+      "name": "wide",
+      "width": 768,
+      "depth": 4,
+      "heads": 12,
+      "batch_size": 8,
+      "learning_rate": 0.001,
+      "control": "patch_bottleneck_removed_not_matched_total_compute"
+    }
+  ],
+  "solver_grids": [16, 32, 64, 128],
+  "measurement_grids": [16, 32, 64, 128],
+  "n_validation": 1000,
+  "n_trajectories": 8,
+  "n_decoded_trajectories": 2,
+  "dataset_seed": 42,
+  "noise_seed": 123,
+  "validation_seed": 456,
+  "device": "cuda",
+  "threads": 2,
+  "disk_budget_gb": 2048,
+  "relative_tolerance": 0.05,
+  "absolute_tolerance": 0.000001,
+  "quality": {
+    "metrics": ["fid", "kid", "psnr", "ssim", "ms_ssim", "lpips"],
+    "validation_samples": 1000,
+    "test_samples": 10000,
+    "reconstruction_samples": 1000,
+    "batch_size": 16,
+    "kid_subset_size": 1000,
+    "kid_subsets": 50,
+    "seed": 789
+  }
+}

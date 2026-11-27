@@ -6,8 +6,7 @@ from .data import Array
 from .fields import Velocity
 
 
-def integrate(velocity: Velocity, initial: Array, times: Array) -> Array:
-    """Return positions with shape (time, particle, dimension)."""
+def _positions(velocity: Velocity, initial: Array, times: Array):
     initial = np.asarray(initial, dtype=np.float64)
     times = np.asarray(times, dtype=np.float64)
     if initial.ndim != 2 or 0 in initial.shape or not np.all(np.isfinite(initial)):
@@ -28,14 +27,32 @@ def integrate(velocity: Velocity, initial: Array, times: Array) -> Array:
             raise ValueError("Velocity returned a wrong-shaped or nonfinite array.")
         return result
 
-    paths = np.empty((len(times), *initial.shape), dtype=np.float64)
-    paths[0] = initial
+    x = initial.copy()
+    yield x
     for i, dt in enumerate(np.diff(times)):
-        t, x = times[i], paths[i]
+        t = times[i]
         midpoint = float(t + dt / 2)
         k1 = evaluate(float(t), x)
         k2 = evaluate(midpoint, x + dt * k1 / 2)
         k3 = evaluate(midpoint, x + dt * k2 / 2)
         k4 = evaluate(float(times[i + 1]), x + dt * k3)
-        paths[i + 1] = x + dt * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+        x = x + dt * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+        yield x
+
+
+def integrate(velocity: Velocity, initial: Array, times: Array) -> Array:
+    """Return positions with shape (time, particle, dimension)."""
+    positions = _positions(velocity, initial, times)
+    first = next(positions)
+    paths = np.empty((len(times), *first.shape), dtype=np.float64)
+    paths[0] = first
+    for index, point in enumerate(positions, 1):
+        paths[index] = point
     return paths
+
+
+def integrate_endpoint(velocity: Velocity, initial: Array, times: Array) -> Array:
+    """Use the same RK4 steps without retaining the trajectory."""
+    for endpoint in _positions(velocity, initial, times):
+        pass
+    return endpoint

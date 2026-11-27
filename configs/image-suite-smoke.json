@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "label": "cpu-smoke-not-a-ranking",
+  "representations": ["pixels"],
+  "couplings": ["independent", "ot"],
+  "training_sizes": [4],
+  "training_seeds": [42],
+  "checkpoints": [1, 2],
+  "capacities": [
+    {
+      "name": "small",
+      "width": 8,
+      "depth": 1,
+      "heads": 2,
+      "batch_size": 2,
+      "learning_rate": 0.001,
+      "control": "pipeline_smoke_not_capacity_matched"
+    }
+  ],
+  "solver_grids": [2, 4, 8],
+  "measurement_grids": [2, 4, 8],
+  "n_validation": 8,
+  "n_trajectories": 2,
+  "n_decoded_trajectories": 1,
+  "device": "cpu",
+  "threads": 2,
+  "disk_budget_gb": 20,
+  "quality": {
+    "metrics": ["fid", "kid", "psnr", "ssim", "ms_ssim", "lpips"],
+    "validation_samples": 8,
+    "test_samples": 8,
+    "reconstruction_samples": 4,
+    "batch_size": 2,
+    "kid_subset_size": 4,
+    "kid_subsets": 5,
+    "seed": 789
+  }
+}

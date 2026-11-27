@@ -98,6 +98,21 @@ def test_grid_evaluation_never_trains_and_decodes_finest_once(tmp_path):
     for grid in smoke.grids:
         with np.load(tmp_path / f"native-{grid}.npz") as native, np.load(tmp_path / f"pixel-{grid}.npz") as pixel:
             np.testing.assert_allclose(native["bending_energy"][:1], pixel["bending_energy"])
+    class CountingNonlinearPixels(CountingPixels):
+        def decode(self, latents):
+            decoded = super().decode(latents).clone()
+            decoded[:, 1] = decoded[:, 1].square()
+            return decoded
+
+    nonlinear = CountingNonlinearPixels(16)
+    refined = evaluate_checkpoint(
+        state, transform, replace(smoke, decoded_solver_checks=True), nonlinear, initial,
+        tmp_path / "nonlinear", validation, validation, 0.1,
+    )
+    assert nonlinear.calls == 2 * 9 + smoke.n_eval + 2 * 3
+    assert refined["pixel_solver_status"] != "not_checked_independently"
+    with np.load(tmp_path / "nonlinear/solver-2.npz") as native, np.load(tmp_path / "nonlinear/pixel-solver-2.npz") as pixel:
+        assert not np.allclose(native["normalized_bending"][:1], pixel["normalized_bending"])
 
 
 def test_plan_convergence_status_and_model_seed_statistics(tmp_path):
