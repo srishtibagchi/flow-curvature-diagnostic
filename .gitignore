@@ -1,5 +1,6 @@
 .venv/
 .venv-cuda/
+.venv-cuda-cu*/
 .venv-suite-tools/
 __pycache__/
 *.py[cod]

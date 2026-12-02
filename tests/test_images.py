@@ -183,6 +183,37 @@ def test_representation_cache_and_training_only_normalization(tmp_path):
         fit_scalar_transform(np.ones((4, 3, 16, 16)))
 
 
+def test_representation_cache_recovers_interrupted_encoding(tmp_path, capsys):
+    images = np.random.default_rng(4).random((4, 3, 16, 16), dtype=np.float32)
+    class InterruptedPixels(Pixels):
+        def encode(self, images):
+            raise RuntimeError("interrupted")
+
+    identity = {"images": [1, 2, 3, 4]}
+    with pytest.raises(RuntimeError, match="interrupted"):
+        encode_targets(InterruptedPixels(16), images, tmp_path, identity)
+    targets, _ = encode_targets(Pixels(16), images, tmp_path, identity)
+    np.testing.assert_array_equal(targets, images)
+    assert "Rebuilding incomplete" in capsys.readouterr().err
+    directory = next(tmp_path.iterdir())
+    assert not (directory / "in-progress.json").exists()
+
+
+def test_representation_cache_does_not_overwrite_unowned_partial_data(tmp_path):
+    images = np.random.default_rng(4).random((4, 3, 16, 16), dtype=np.float32)
+    class InterruptedPixels(Pixels):
+        def encode(self, images):
+            raise RuntimeError("interrupted")
+
+    identity = {"images": [1, 2, 3, 4]}
+    with pytest.raises(RuntimeError, match="interrupted"):
+        encode_targets(InterruptedPixels(16), images, tmp_path, identity)
+    directory = next(tmp_path.iterdir())
+    (directory / "in-progress.json").unlink()
+    with pytest.raises(FileExistsError, match="no recovery marker"):
+        encode_targets(Pixels(16), images, tmp_path, identity)
+
+
 def test_image_runner_offline_completion_failure_and_download_gate(tmp_path):
     rng = np.random.default_rng(2)
     train = rng.random((4, 3, 16, 16), dtype=np.float32)

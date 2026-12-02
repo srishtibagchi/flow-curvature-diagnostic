@@ -178,11 +178,29 @@ def test_offline_suite_resume_outputs_and_explicit_finalists(tmp_path, monkeypat
     modified = snapshot.stat().st_mtime_ns
     run_suite(config, root, cache, image_data=(images, metadata), evaluator=evaluator)
     assert snapshot.stat().st_mtime_ns == modified
+    suite_path = root / "suite.json"
+    saved_suite = json.loads(suite_path.read_text())
+    saved_suite["config"]["device"] = "cuda"
+    suite_path.write_text(json.dumps(saved_suite))
+    for sweep_path in root.glob("*/sweep.json"):
+        saved_sweep = json.loads(sweep_path.read_text())
+        saved_sweep["config"]["device"] = "cuda"
+        sweep_path.write_text(json.dumps(saved_sweep))
+    with pytest.raises(ValueError, match="mismatch"):
+        run_suite(config, root, cache, image_data=(images, metadata), evaluator=evaluator)
+    resumed = run_suite(
+        config, root, cache, image_data=(images, metadata), evaluator=evaluator, allow_device_change=True,
+    )
+    assert resumed["config"]["device"] == "cuda"
+    assert resumed["execution_provenance"][-1]["device"] == "cpu"
     selected = {
         "schema_version": 2, "reason": "Fixture selection from validation only",
         "finalists": [{"child": "n2-small-pixels", "stream": "pixels-ot-w8-d1-s42", "update": 2}],
     }
-    final = run_suite(config, root, cache, "finalists", selected, image_data=(images, metadata), evaluator=evaluator)
+    final = run_suite(
+        config, root, cache, "finalists", selected, image_data=(images, metadata), evaluator=evaluator,
+        allow_device_change=True,
+    )
     assert final["test_status"] == "explicit_finalists_evaluated"
     assert len(final["finalists"]) == 1
     quality = json.loads((root / "n2-small-pixels/pixels-ot-w8-d1-s42/test-2/quality.json").read_text())
@@ -193,7 +211,10 @@ def test_offline_suite_resume_outputs_and_explicit_finalists(tmp_path, monkeypat
     with pytest.raises(ValueError, match="Unknown"):
         finalist_entries(config, {**selected, "finalists": [{**selected["finalists"][0], "update": 3}]})
     with pytest.raises(ValueError, match="mismatch"):
-        run_suite(replace(config, training_sizes=(3,)), root, cache, image_data=(images, metadata), evaluator=evaluator)
+        run_suite(
+            replace(config, training_sizes=(3,)), root, cache, image_data=(images, metadata),
+            evaluator=evaluator, allow_device_change=True,
+        )
 
 
 def test_representation_effects_do_not_pool_data_or_capacity_profiles():

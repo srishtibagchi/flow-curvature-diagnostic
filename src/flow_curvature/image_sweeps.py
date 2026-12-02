@@ -7,8 +7,10 @@ import hashlib
 from importlib.metadata import version
 import json
 from pathlib import Path
+import pickle
 import platform
 import resource
+import sys
 import time
 from typing import Callable
 
@@ -112,6 +114,43 @@ def directory_bytes(root: Path) -> int:
     return sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) if root.exists() else 0
 
 
+def compatible_config(saved: dict, current: dict, allow_device_change: bool) -> bool:
+    saved, current = dict(saved), dict(current)
+    if allow_device_change:
+        saved.pop("device", None)
+        current.pop("device", None)
+    return saved == current
+
+
+def latest_training_snapshot(checkpoints_dir: Path) -> tuple[dict | None, int]:
+    candidates = []
+    unreadable = []
+    for path in checkpoints_dir.glob("step-*.pt"):
+        update = int(path.stem.split("-")[-1])
+        candidates.append((update, path, None))
+    for path in checkpoints_dir.glob("recovery-[01].pt"):
+        try:
+            state = torch.load(path, weights_only=True, map_location="cpu")
+            update = state["completed_updates"]
+            if type(update) is not int or update < 1:
+                raise ValueError("Invalid completed update.")
+        except (OSError, EOFError, RuntimeError, ValueError, TypeError, KeyError, IndexError, pickle.UnpicklingError) as error:
+            print(f"Warning: ignoring unreadable recovery snapshot {path}: {error}", file=sys.stderr)
+            unreadable.append(path)
+            continue
+        candidates.append((update, path, state))
+    if not candidates:
+        if unreadable:
+            raise RuntimeError(f"No readable training snapshot in {checkpoints_dir}.")
+        return None, 0
+    update, path, state = max(candidates, key=lambda candidate: candidate[0])
+    if state is None:
+        state = torch.load(path, weights_only=True, map_location="cpu")
+    if state["completed_updates"] != update:
+        raise ValueError(f"Checkpoint update does not match filename: {path}")
+    return state, update
+
+
 def work_plan(config: SweepConfig) -> dict:
     streams = len(config.representations) * len(config.couplings) * len(config.capacities) * len(config.training_seeds)
     checkpoints = streams * len(config.checkpoints)
@@ -158,7 +197,7 @@ def budget_guard(config: SweepConfig, root: Path, cache: Path) -> dict:
     cache_reserve = (config.n_train + 2 * config.n_validation) * (
         3 * 256**2 + sum(dimensions[n] for n in config.representations)
     ) * 4
-    reserve = trajectory_workspace * 3 + checkpoints_bytes + cache_reserve + 100_000_000
+    reserve = trajectory_workspace * 3 + checkpoints_bytes + cache_reserve + largest_training_model * 9 // 4 + 100_000_000
     if used + reserve > config.disk_budget_gb * 1e9:
         raise OSError(f"Retained {used} + reserved {reserve} bytes exceed cumulative budget; no files deleted.")
     minimum_ram = (
@@ -372,6 +411,7 @@ def run_sweep(
     config: SweepConfig, root: Path, cache: Path, phase: str = "all", selection: dict | None = None,
     *, image_data: tuple[dict, dict] | None = None,
     quality_callback: Callable | None = None,
+    recovery_interval: int | None = None, allow_device_change: bool = False,
 ) -> dict:
     if config.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; no CPU fallback.")
@@ -384,9 +424,9 @@ def run_sweep(
     manifest_path = root / "sweep.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
-        if SweepConfig.from_dict(manifest["config"]) != config:
+        previous = json.loads(json.dumps(asdict(SweepConfig.from_dict(manifest["config"]))))
+        if not compatible_config(previous, identity, allow_device_change):
             raise ValueError("Sweep config mismatch; choose a different output directory.")
-        manifest["config"] = identity
     else:
         manifest = {
             "schema_version": 1, "config": identity, "status": "in_progress", "streams": {},
@@ -418,6 +458,7 @@ def run_sweep(
         },
         "precision": "float32 model inference; float64 integration and geometry",
         "cuda_runtime": torch.version.cuda,
+        "device": config.device,
         "cuda_device": torch.cuda.get_device_name() if config.device == "cuda" else None,
     })
     manifest["budget"] = budget_guard(config, root, cache)
@@ -474,23 +515,26 @@ def run_sweep(
                             heads=config.heads, learning_rate=config.learning_rate,
                         )
                         checkpoints_dir = stream_dir / "checkpoints"
-                        existing = sorted(
-                            checkpoints_dir.glob("step-*.pt"),
-                            key=lambda p: int(p.stem.split("-")[-1]),
-                        ) if checkpoints_dir.exists() else []
-                        completed = int(existing[-1].stem.split("-")[-1]) if existing else 0
+                        resumed, completed = latest_training_snapshot(checkpoints_dir)
                         if phase in ("all", "train") and completed < training.steps:
-                            resumed = torch.load(existing[-1], weights_only=True, map_location=config.device) if existing else None
+                            if resumed is not None:
+                                print(f"Resuming {stream_id} at update {completed} on {config.device}", flush=True)
                             start = time.perf_counter()
                             model, losses, state = train_dit(
                                 all_targets["train"], transform, coupling, training,
                                 device=config.device, checkpoint_dir=checkpoints_dir,
                                 checkpoint_steps=config.checkpoints, resume=resumed,
                                 validation=all_targets["validation"], validation_seed=config.validation_seed,
+                                recovery_interval=recovery_interval, allow_device_change=allow_device_change,
                             )
                             entry["training_wall_seconds"] = entry.get("training_wall_seconds", 0) + time.perf_counter() - start
                             entry["training_timings"] = state["timings"]
                             del model, losses, state, resumed
+                        if (checkpoints_dir / f"step-{training.steps}.pt").is_file():
+                            for recovery in list(checkpoints_dir.glob("recovery-[01].pt")) + list(
+                                checkpoints_dir.glob("recovery-[01].pt.tmp")
+                            ):
+                                recovery.unlink()
                         entry.setdefault("evaluations", {})
                         for update in config.checkpoints:
                             checkpoint = checkpoints_dir / f"step-{update}.pt"

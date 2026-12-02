@@ -19,7 +19,7 @@ from .image_data import CIFAR_MD5, image_tensor, write_json
 from .image_experiment import (
     ImageConfig, download_assets, download_manifest, resource_preflight, save_image_grid,
 )
-from .image_sweeps import SweepConfig, directory_bytes, run_sweep, work_plan
+from .image_sweeps import SweepConfig, compatible_config, directory_bytes, run_sweep, work_plan
 from .integration import integrate_endpoint
 from .quality import QualityConfig, QualityEvaluator, feature_metrics
 from .quality_assets import asset_manifest, setup_assets
@@ -151,7 +151,7 @@ class SuiteConfig:
 
 def suite_plan(config: SuiteConfig, root: Path, cache: Path) -> dict:
     children = []
-    retained_outputs = checkpoints_bytes = model_ram = 0
+    retained_outputs = checkpoints_bytes = model_ram = recovery_bytes = 0
     pixel_dimension = 3 * 256**2
     dimensions = {**{s.name: int(np.prod(s.shape)) for s in SPECS}, "pixels": pixel_dimension}
     with torch.random.fork_rng(devices=[]), torch.device("meta"):
@@ -175,6 +175,7 @@ def suite_plan(config: SuiteConfig, root: Path, cache: Path) -> dict:
             )
             checkpoints_bytes += count * parameters * 12
             model_ram = max(model_ram, parameters * 16)
+            recovery_bytes = max(recovery_bytes, parameters * 12 * 3)
     streams = sum(child["training_streams"] for child in children)
     checkpoints = sum(child["evaluated_checkpoints"] for child in children)
     rendered_cache = (max(config.training_sizes) + config.n_validation + config.quality.test_samples) * (pixel_dimension + 3 * 32**2) * 4
@@ -185,7 +186,7 @@ def suite_plan(config: SuiteConfig, root: Path, cache: Path) -> dict:
     weights = sum(size for spec in SPECS if spec.name in config.representations for _, size in spec.files)
     quality_weights = asset_manifest(cache / "quality", config.quality.metrics)["download_bytes"]
     final_features = streams * config.quality.test_samples * 2048 * 4
-    output_reserve = retained_outputs + checkpoints_bytes + final_features
+    output_reserve = retained_outputs + checkpoints_bytes + final_features + recovery_bytes
     cache_reserve = rendered_cache + latent_cache + weights + quality_weights
     split_identity = data_identity(config)
     split_digest = hashlib.sha256(json.dumps(split_identity, sort_keys=True).encode()).hexdigest()[:20]
@@ -482,6 +483,7 @@ def finalist_entries(config: SuiteConfig, selection: dict | None) -> list[dict]:
 def run_suite(
     config: SuiteConfig, root: Path, cache: Path, phase: str = "all", selection: dict | None = None,
     *, image_data: tuple[dict, dict] | None = None, evaluator: QualityEvaluator | None = None,
+    recovery_interval: int | None = None, allow_device_change: bool = False,
 ) -> dict:
     from .sweep_results import summarize_suite
 
@@ -502,7 +504,7 @@ def run_suite(
     manifest = json.loads(path.read_text()) if path.is_file() else {
         "schema_version": 2, "config": identity, "children": {}, "finalists": {},
     }
-    if manifest["config"] != identity:
+    if not compatible_config(manifest["config"], identity, allow_device_change):
         raise ValueError("Suite config mismatch; use a new output directory.")
     manifest["work_plan"] = suite_guard(config, root, cache)
     manifest["status"] = "in_progress"
@@ -556,6 +558,7 @@ def run_suite(
                     child, root / child_id, cache, phase if phase != "all" else "all",
                     image_data=(subset, metadata),
                     quality_callback=validation_quality if phase != "train" else None,
+                    recovery_interval=recovery_interval, allow_device_change=allow_device_change,
                 )
                 manifest["children"][child_id] = {
                     "path": child_id, "status": result["status"], "n_train": child.n_train,
@@ -622,11 +625,18 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("results/image-suite"))
     parser.add_argument("--cache-dir", type=Path, default=Path("data/images"))
     parser.add_argument("--selection", type=Path)
+    parser.add_argument("--device", choices=("cpu", "cuda"), help="Override the configured execution device.")
+    parser.add_argument("--recovery-interval", type=int, help="Save a recovery snapshot every N updates.")
+    parser.add_argument("--allow-device-change", action="store_true", help="Allow resuming on a different device type.")
     parser.add_argument("--phase", choices=(
         "plan", "asset-manifest", "download-assets", "train", "evaluate", "finalists", "aggregate", "all",
     ), default="plan")
     args = parser.parse_args()
     config = SuiteConfig.from_dict(json.loads(args.config.read_text()))
+    if args.recovery_interval is not None and args.recovery_interval < 1:
+        parser.error("--recovery-interval must be positive")
+    if args.device:
+        config = replace(config, device=args.device)
     if args.phase == "plan":
         print(json.dumps(suite_plan(config, args.output_dir, args.cache_dir), indent=2))
     elif args.phase in ("asset-manifest", "download-assets"):
@@ -646,7 +656,10 @@ def main():
             setup_assets(args.cache_dir / "quality", config.quality.metrics)
     else:
         selection = json.loads(args.selection.read_text()) if args.selection else None
-        run_suite(config, args.output_dir, args.cache_dir, args.phase, selection)
+        run_suite(
+            config, args.output_dir, args.cache_dir, args.phase, selection,
+            recovery_interval=args.recovery_interval, allow_device_change=args.allow_device_change,
+        )
 
 
 if __name__ == "__main__":

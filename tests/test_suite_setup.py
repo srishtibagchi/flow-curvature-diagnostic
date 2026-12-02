@@ -20,10 +20,10 @@ def setup_project(tmp_path):
     log = tmp_path / "calls.jsonl"
     binary = tmp_path / "bin"
     binary.mkdir()
-    for name in ("bash", "dirname", "realpath", "tr"):
+    for name in ("bash", "dirname", "realpath", "tr", "mv"):
         (binary / name).symlink_to(shutil.which(name))
     python_stub = f"""#!/bin/bash
-if [[ "$1" == -c && "$2" == *"import torch"* ]]; then
+if [[ "$1" == "-" && $# -eq 1 ]]; then
   exit "${{FAKE_CUDA_FAIL:-0}}"
 elif [[ "$1" == -c && "$2" == *"importlib.metadata"* ]]; then
   printf 'torch==2.15.0+cu130\\ntorchvision==0.29.2+cu130\\n'
@@ -179,3 +179,72 @@ else:
     assert recorded[0]["args"] == ["-m", "venv", str(project / ".venv-suite-tools")]
     assert recorded[1]["args"] == ["-m", "pip", "install", "uv==0.13.10"]
     assert (project / ".venv-suite-tools/bin/uv").is_file()
+
+
+@pytest.mark.parametrize(("driver", "index"), [("580.65.06", "cu130"), ("550.54.14", "cu126")])
+def test_auto_research_selects_driver_wheel_and_preserves_full_profile(setup_project, driver, index):
+    binary = Path(setup_project[2]["PATH"])
+    smi = binary / "nvidia-smi"
+    smi.write_text(f"#!/bin/bash\nprintf '{driver}\\n'\n")
+    smi.chmod(0o755)
+    result = invoke(setup_project, "auto-research", "--plan-only")
+    assert result.returncode == 0, result.stderr
+    recorded = calls(setup_project)
+    install = next(row["args"] for row in recorded if row["tool"] == "uv" and row["args"][0] == "pip")
+    assert f"https://download.pytorch.org/whl/{index}" in install
+    assert "torch==2.14.1" in install and "torchvision==0.29.1" in install
+    plan = next(row for row in recorded if row["tool"] == "runner")
+    assert "image-suite-research.json" in plan["args"][0]
+    assert plan["args"][plan["args"].index("--device") + 1] == "cuda"
+    assert plan["args"][plan["args"].index("--recovery-interval") + 1] == "100"
+    assert "--allow-device-change" in plan["args"]
+
+
+def test_auto_research_cpu_fallback_and_probe_errors(setup_project):
+    result = invoke(setup_project, "auto-research", "--plan-only")
+    assert result.returncode == 0, result.stderr
+    recorded = calls(setup_project)
+    plan = next(row for row in recorded if row["tool"] == "runner")
+    assert "image-suite-research.json" in plan["args"][0]
+    assert plan["args"][plan["args"].index("--device") + 1] == "cpu"
+    assert "extremely slow" in result.stderr
+    smi = Path(setup_project[2]["PATH"]) / "nvidia-smi"
+    smi.write_text("#!/bin/bash\nprintf '580.65.06\\n'\n")
+    smi.chmod(0o755)
+    setup_project[1].unlink()
+    result = invoke(setup_project, "auto-research", "--plan-only", extra_env={"FAKE_CUDA_FAIL": "10"})
+    assert result.returncode == 0, result.stderr
+    assert any(row["tool"] == "uv" and row["args"][0] == "sync" for row in calls(setup_project))
+    setup_project[1].unlink()
+    result = invoke(setup_project, "auto-research", "--plan-only", extra_env={"FAKE_CUDA_FAIL": "1"})
+    assert result.returncode != 0
+    assert not any(row["tool"] == "runner" for row in calls(setup_project))
+
+
+def test_auto_research_rejects_bad_interval(setup_project):
+    result = invoke(setup_project, "auto-research", "--recovery-interval", "0")
+    assert result.returncode == 2
+    assert "positive integer" in result.stderr
+    assert not calls(setup_project)
+
+
+def test_auto_research_old_driver_uses_cpu_and_custom_interval(setup_project):
+    smi = Path(setup_project[2]["PATH"]) / "nvidia-smi"
+    smi.write_text("#!/bin/bash\nprintf '510.47.03\\n'\n")
+    smi.chmod(0o755)
+    result = invoke(setup_project, "auto-research", "--plan-only", "--recovery-interval", "25")
+    assert result.returncode == 0, result.stderr
+    plan = next(row for row in calls(setup_project) if row["tool"] == "runner")
+    assert plan["args"][plan["args"].index("--device") + 1] == "cpu"
+    assert plan["args"][plan["args"].index("--recovery-interval") + 1] == "25"
+
+
+def test_auto_research_ignores_inherited_index(setup_project):
+    result = invoke(
+        setup_project, "auto-research", "--plan-only",
+        extra_env={"CUDA_INDEX": "https://download.pytorch.org/whl/cu130"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Ignoring CUDA_INDEX" in result.stderr
+    plan = next(row for row in calls(setup_project) if row["tool"] == "runner")
+    assert plan["args"][plan["args"].index("--device") + 1] == "cpu"

@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 
@@ -113,6 +114,7 @@ def train_dit(
     *, device: str = "cpu", checkpoint_dir: Path | None = None,
     checkpoint_steps: tuple[int, ...] = (), resume: dict | None = None,
     validation: np.ndarray | None = None, validation_seed: int = 0,
+    recovery_interval: int | None = None, allow_device_change: bool = False,
 ) -> tuple[TinyDiT, np.ndarray, dict]:
     if method not in ("independent", "ot"):
         raise ValueError(f"Unknown coupling: {method}")
@@ -123,6 +125,8 @@ def train_dit(
         raise RuntimeError("CUDA requested but unavailable; no CPU fallback.")
     if any(step < 1 or step > config.steps for step in checkpoint_steps):
         raise ValueError("Checkpoint updates must be within the training budget.")
+    if recovery_interval is not None and (type(recovery_interval) is not int or recovery_interval < 1):
+        raise ValueError("Recovery interval must be a positive integer.")
     if validation is not None and (len(validation) < 2 or tuple(validation.shape[1:]) != config.shape):
         raise ValueError("Invalid validation targets.")
     data_digest = hashlib.sha256()
@@ -149,22 +153,30 @@ def train_dit(
     raw_digest = ""
     history = []
     completed = 0
+    execution_segments = [{"device": target_device.type, "from_update": 0}]
     timings = {"updates_seconds": 0.0, "assignment_seconds": 0.0, "validation_seconds": 0.0}
     if resume is not None:
         expected = asdict(config)
         actual = dict(resume["config"])
+        previous_identity = dict(resume.get("identity", {}))
+        if allow_device_change and previous_identity.get("device_type") in ("cpu", "cuda"):
+            previous_identity["device_type"] = target_device.type
         expected.pop("steps")
         actual.pop("steps")
         actual["shape"] = tuple(actual["shape"])
         if (
             resume.get("schema_version") != 2 or actual != expected
-            or resume.get("coupling") != method or resume.get("identity") != identity
+            or resume.get("coupling") != method or previous_identity != identity
             or resume["completed_updates"] > config.steps
         ):
             raise ValueError("Incompatible checkpoint resume (data, architecture, objective, device or schema).")
         model.load_state_dict(resume["model"])
         optimizer.load_state_dict(resume["optimizer"])
         completed = resume["completed_updates"]
+        previous_device = resume["identity"]["device_type"]
+        execution_segments = list(resume.get("execution_segments", [{"device": previous_device, "from_update": 0}]))
+        if previous_device != target_device.type:
+            execution_segments.append({"device": target_device.type, "from_update": completed})
         losses[:completed] = resume["losses"]
         costs[:completed] = resume["normalized_assignment_cost"]
         sample_rng.bit_generator.state = json.loads(resume["sample_rng"])
@@ -189,7 +201,22 @@ def train_dit(
             "losses": losses[:update].tolist(), "validation_history": list(history),
             "sample_rng": json.dumps(sample_rng.bit_generator.state),
             "pairing_rng": json.dumps(pairing_rng.bit_generator.state), "timings": dict(timings),
+            "execution_segments": execution_segments,
         }
+
+    def save_snapshot(destination: Path, update: int) -> None:
+        temporary = destination.with_suffix(".pt.tmp")
+        with temporary.open("wb") as file:
+            torch.save(snapshot(update), file)
+            file.flush()
+            os.fsync(file.fileno())
+        temporary.replace(destination)
+        if hasattr(os, "O_DIRECTORY"):
+            directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
     def validate() -> float:
         rng = np.random.default_rng(validation_seed)
@@ -250,9 +277,10 @@ def train_dit(
                 destination = checkpoint_dir / f"step-{step + 1}.pt"
                 if destination.exists():
                     raise FileExistsError(destination)
-                temporary = destination.with_suffix(".pt.tmp")
-                torch.save(snapshot(step + 1), temporary)
-                temporary.replace(destination)
+                save_snapshot(destination, step + 1)
+        if checkpoint_dir is not None and recovery_interval and (step + 1) % recovery_interval == 0:
+            destination = checkpoint_dir / f"recovery-{(step + 1) // recovery_interval % 2}.pt"
+            save_snapshot(destination, step + 1)
     model.eval()
     state = snapshot(config.steps)
     return model, losses, state

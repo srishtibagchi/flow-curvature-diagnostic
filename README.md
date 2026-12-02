@@ -442,6 +442,11 @@ Reconstruction quality alone cannot certify generation quality.
 For one-command setup **and** execution from the repository root:
 
 ```bash
+# Full research suite: detect a compatible NVIDIA driver, otherwise use CPU.
+./scripts/setup_and_run_image_suite.sh auto-research --download-assets \
+  --output-dir /persistent/results/suite-research \
+  --cache-dir /persistent/image-cache
+
 # CPU: bootstraps uv if missing, prepares the locked environment, then runs smoke.
 ./scripts/setup_and_run_image_suite.sh cpu-smoke --download-assets
 
@@ -449,6 +454,35 @@ For one-command setup **and** execution from the repository root:
 ./scripts/setup_and_run_image_suite.sh cuda-research \
   --cuda-index "$CUDA_INDEX" --download-assets
 ```
+
+`auto-research` selects pinned PyTorch 2.14.1/torchvision 0.29.1 CUDA 13.0
+wheels for NVIDIA driver 580 or newer, or CUDA 12.6 wheels for driver 525–579.
+It probes CUDA with a small operation and uses the separate CPU environment
+if there is no usable GPU. CUDA minor-version compatibility can still have
+driver or GPU-architecture limitations; unexpected probe, installation,
+network, out-of-memory and experiment errors are reported rather than silently
+retried on CPU. GPU use requires a working compatible NVIDIA driver. The CPU
+fallback runs the **same full research profile**, not the smoke profile, and
+can be extremely slow. No CUDA version or toolkit installation is needed.
+
+The wrapper saves recovery snapshots every 100 training updates by default;
+set `--recovery-interval N` to change this. These snapshots are separate from
+evaluation checkpoints. Restart the same command with the same output and
+cache directories after interruption; completed work is reused and partial
+evaluation is recomputed. Keep both directories on persistent storage that
+survives shutdown or replacement. Up to one interval of training work may be
+lost. The two alternating recovery files retain the previous snapshot, and
+an unreadable snapshot is reported. Do not run two processes against the same
+output directory at once. Interrupted representation-cache creation is
+rebuilt; older incomplete caches without a recovery marker require manual
+inspection rather than automatic overwriting.
+
+`auto-research` permits a GPU-to-CPU or CPU-to-GPU resume while preserving
+other compatibility checks. The snapshot records device transitions, and
+suite/sweep manifests record execution provenance. Floating-point results may
+differ across devices; cross-device resume is not bit-for-bit reproducible.
+Cached inputs must remain available and compatible. Other profiles retain
+their explicit device behavior.
 
 Set `CUDA_INDEX` to the wheel index from the
 [PyTorch installation selector](https://pytorch.org/get-started/locally/),
@@ -468,6 +502,9 @@ experiments; it cannot be combined with `--download-assets`.
 `--output-dir`, `--cache-dir` and `--selection` are forwarded, so test finalists
 can be included in the same run. Defaults are `results/suite-smoke` and
 `results/suite-research`. Research compute remains expensive and opt-in.
+`--cuda-index` (or `CUDA_INDEX`) applies only to `cuda-research`.
+An inherited `CUDA_INDEX` is ignored in automatic mode.
+Use `--help` to see all wrapper options.
 
 For manual environment setup or separate phases instead:
 

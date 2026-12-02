@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 from PIL import Image
@@ -130,9 +131,19 @@ def encode_targets(
             np.load(directory / "targets.npy", mmap_mode="r", allow_pickle=False),
             ScalarTransform(**saved["training_transform"]),
         )
+    marker = directory / "in-progress.json"
     if directory.exists():
-        raise FileExistsError(f"Incomplete representation cache: {directory}")
-    directory.mkdir(parents=True)
+        allowed = {"targets.npy", "in-progress.json", "in-progress.json.tmp", "metadata.json.tmp"}
+        if any(path.name not in allowed or not path.is_file() for path in directory.iterdir()):
+            raise FileExistsError(f"Incomplete representation cache has unexpected files: {directory}")
+        if (directory / "targets.npy").exists() and not marker.is_file():
+            raise FileExistsError(f"Incomplete representation cache has no recovery marker: {directory}")
+        if marker.is_file() and json.loads(marker.read_text()) != {"identity": identity}:
+            raise ValueError("Incomplete representation cache identity mismatch.")
+        print(f"Rebuilding incomplete representation cache: {directory}", file=sys.stderr)
+    else:
+        directory.mkdir(parents=True)
+    write_json(marker, {"identity": identity})
     targets = np.lib.format.open_memmap(
         directory / "targets.npy", mode="w+", dtype=np.float32,
         shape=(len(images), *representation.shape),
@@ -151,5 +162,6 @@ def encode_targets(
         "identity": identity, "shape": list(targets.shape),
         "training_transform": asdict(transform),
     })
+    marker.unlink()
     del targets
     return np.load(directory / "targets.npy", mmap_mode="r", allow_pickle=False), transform

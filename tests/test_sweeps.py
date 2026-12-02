@@ -10,7 +10,8 @@ pytest.importorskip("diffusers")
 from flow_curvature.dit import DiTConfig, TinyDiT, train_dit
 from flow_curvature.image_data import fit_scalar_transform
 from flow_curvature.image_sweeps import (
-    SweepConfig, budget_guard, comparison_changes, evaluate_checkpoint, grid_status, run_sweep, work_plan,
+    SweepConfig, budget_guard, comparison_changes, compatible_config, evaluate_checkpoint, grid_status,
+    latest_training_snapshot, run_sweep, work_plan,
 )
 from flow_curvature.representations import Pixels
 from flow_curvature.sweep_results import load_results, paired_differences, seed_summaries, summarize_sweep
@@ -59,6 +60,59 @@ def test_checkpoint_prefix_resume_and_validation_rng(tmp_path):
     if not torch.cuda.is_available():
         with pytest.raises(RuntimeError, match="CUDA"):
             train_dit(targets, transform, "ot", config, device="cuda")
+
+
+def test_recovery_snapshots_resume_and_preserve_compatibility(tmp_path, monkeypatch, capsys):
+    rng = np.random.default_rng(7)
+    targets = rng.random((4, 3, 8, 8), dtype=np.float32)
+    transform = fit_scalar_transform(targets)
+    config = DiTConfig((3, 8, 8), 2, width=8, depth=1, heads=2, steps=5, batch_size=2)
+    _, expected_losses, expected = train_dit(targets, transform, "ot", config)
+    save = torch.save
+    def interrupt_on_second_recovery(state, destination, *args, **kwargs):
+        if hasattr(destination, "name") and str(destination.name).endswith("recovery-0.pt.tmp"):
+            raise OSError("simulated interruption")
+        return save(state, destination, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "save", interrupt_on_second_recovery)
+    with pytest.raises(OSError, match="simulated interruption"):
+        train_dit(targets, transform, "ot", config, checkpoint_dir=tmp_path, recovery_interval=2)
+    monkeypatch.setattr(torch, "save", save)
+    state, update = latest_training_snapshot(tmp_path)
+    assert update == 2
+    assert state is not None
+    _, losses, resumed = train_dit(targets, transform, "ot", config, resume=state)
+    np.testing.assert_array_equal(losses, expected_losses)
+    for key in expected["model"]:
+        torch.testing.assert_close(resumed["model"][key], expected["model"][key], rtol=0, atol=0)
+    for index, values in expected["optimizer"]["state"].items():
+        for key, value in values.items():
+            torch.testing.assert_close(resumed["optimizer"]["state"][index][key], value, rtol=0, atol=0)
+    (tmp_path / "recovery-0.pt").write_bytes(b"broken")
+    assert latest_training_snapshot(tmp_path)[1] == 2
+    assert "unreadable recovery" in capsys.readouterr().err
+    state["identity"]["device_type"] = "cuda"
+    state["execution_segments"] = [{"device": "cuda", "from_update": 0}]
+    with pytest.raises(ValueError, match="Incompatible"):
+        train_dit(targets, transform, "ot", config, resume=state)
+    _, _, moved = train_dit(targets, transform, "ot", config, resume=state, allow_device_change=True)
+    assert moved["execution_segments"] == [{"device": "cuda", "from_update": 0}, {"device": "cpu", "from_update": 2}]
+    with pytest.raises(ValueError, match="Incompatible"):
+        train_dit(targets + 1, transform, "ot", config, resume=state, allow_device_change=True)
+    assert compatible_config({"device": "cuda", "seed": 1}, {"device": "cpu", "seed": 1}, True)
+    assert not compatible_config({"device": "cuda", "seed": 1}, {"device": "cpu", "seed": 2}, True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_resume_cuda_checkpoint_on_cpu(tmp_path):
+    targets = np.random.default_rng(1).random((4, 3, 8, 8), dtype=np.float32)
+    transform = fit_scalar_transform(targets)
+    config = DiTConfig((3, 8, 8), 2, width=8, depth=1, heads=2, steps=2, batch_size=2)
+    train_dit(targets, transform, "ot", config, device="cuda", checkpoint_dir=tmp_path, checkpoint_steps=(1,))
+    state = torch.load(tmp_path / "step-1.pt", weights_only=True, map_location="cpu")
+    _, losses, resumed = train_dit(targets, transform, "ot", config, resume=state, allow_device_change=True)
+    assert np.isfinite(losses).all()
+    assert resumed["completed_updates"] == 2
 
 
 def test_grid_evaluation_never_trains_and_decodes_finest_once(tmp_path):
@@ -192,3 +246,38 @@ def test_staged_runner_resume_selection_and_aggregation_offline(tmp_path, monkey
     (root / "pixels-independent-w8-d1-s42/checkpoints/step-1.pt").unlink()
     with pytest.raises(FileNotFoundError, match="earlier training prefix"):
         run_sweep(config, root, cache)
+
+
+def test_sweep_resumes_interrupted_training_from_recovery(tmp_path, monkeypatch):
+    rng = np.random.default_rng(42)
+    images = {
+        "train": rng.random((3, 3, 16, 16), dtype=np.float32),
+        "validation": rng.random((2, 3, 16, 16), dtype=np.float32),
+        "test": rng.random((2, 3, 16, 16), dtype=np.float32),
+    }
+    monkeypatch.setattr("flow_curvature.image_sweeps.load_representation", lambda *args, **kwargs: Pixels(16))
+    config = SweepConfig(
+        representations=("pixels",), couplings=("independent",), training_seeds=(42,),
+        capacities=((8, 1),), grids=(2, 4, 8), checkpoints=(5,),
+        n_train=3, n_validation=2, batch_size=2,
+    )
+    root, cache = tmp_path / "run", tmp_path / "cache"
+    save = torch.save
+    def interrupt(state, destination, *args, **kwargs):
+        if hasattr(destination, "name") and str(destination.name).endswith("recovery-0.pt.tmp"):
+            raise OSError("simulated interruption")
+        return save(state, destination, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "save", interrupt)
+    with pytest.raises(OSError, match="simulated interruption"):
+        run_sweep(config, root, cache, "train", image_data=(images, {"fixture": True}), recovery_interval=2)
+    checkpoints = root / "pixels-independent-w8-d1-s42" / "checkpoints"
+    assert latest_training_snapshot(checkpoints)[1] == 2
+    monkeypatch.setattr(torch, "save", save)
+    result = run_sweep(
+        config, root, cache, "train", image_data=(images, {"fixture": True}), recovery_interval=2,
+    )
+    assert result["status"] == "trained_not_evaluated"
+    assert torch.load(checkpoints / "step-5.pt", weights_only=True)["completed_updates"] == 5
+    assert not list(checkpoints.glob("recovery-*.pt"))
+    assert not list(checkpoints.glob("recovery-*.pt.tmp"))
